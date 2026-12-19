@@ -1,0 +1,55 @@
+{
+  "Comment": "Thand Saathi check-in: ask, wait for acknowledgement, escalate on silence or help request.",
+  "StartAt": "ComposeMessage",
+  "States": {
+    "ComposeMessage": {
+      "Type": "Task",
+      "Resource": "${ComposeFnArn}",
+      "ResultPath": "$.message",
+      "Retry": [{"ErrorEquals": ["States.TaskFailed"], "MaxAttempts": 2}],
+      "Catch": [{"ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "EscalateSendFailed"}],
+      "Next": "SendCheckin"
+    },
+    "SendCheckin": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke.waitForTaskToken",
+      "Parameters": {
+        "FunctionName": "${SendFnArn}",
+        "Payload": {
+          "person_id.$": "$.person_id",
+          "checkin_id.$": "$$.Execution.Name",
+          "message.$": "$.message",
+          "task_token.$": "$$.Task.Token"
+        }
+      },
+      "TimeoutSecondsPath": "$.ack_timeout_seconds",
+      "ResultPath": "$.ack",
+      "Catch": [
+        {"ErrorEquals": ["States.Timeout"], "ResultPath": "$.error", "Next": "EscalateNoReply"},
+        {"ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "EscalateSendFailed"}
+      ],
+      "Next": "AckChoice"
+    },
+    "AckChoice": {
+      "Type": "Choice",
+      "Choices": [{"Variable": "$.ack.status", "StringEquals": "HELP", "Next": "EscalateHelp"}],
+      "Default": "Done"
+    },
+    "EscalateNoReply": {
+      "Type": "Task", "Resource": "${NotifyFnArn}", "End": true,
+      "Parameters": {"person_id.$": "$.person_id", "checkin_id.$": "$$.Execution.Name", "reason": "NO_REPLY",
+                     "name.$": "$.person.name", "summary.$": "$.risk.summary"}
+    },
+    "EscalateHelp": {
+      "Type": "Task", "Resource": "${NotifyFnArn}", "End": true,
+      "Parameters": {"person_id.$": "$.person_id", "checkin_id.$": "$$.Execution.Name", "reason": "HELP",
+                     "name.$": "$.person.name", "summary.$": "$.risk.summary"}
+    },
+    "EscalateSendFailed": {
+      "Type": "Task", "Resource": "${NotifyFnArn}", "End": true,
+      "Parameters": {"person_id.$": "$.person_id", "checkin_id.$": "$$.Execution.Name", "reason": "SEND_FAILED",
+                     "name.$": "$.person.name", "summary.$": "$.risk.summary"}
+    },
+    "Done": {"Type": "Succeed"}
+  }
+}

@@ -1,0 +1,36 @@
+
+# Python virtual environments
+venv/
+.venv/
+env/
+
+# AWS SAM build artifacts
+.aws-sam/
+
+# Python cache
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+
+# AWS credentials and configuration
+.aws/
+.aws-sam/
+
+# IDE and editor files
+.vscode/
+.idea/
+
+# macOS files
+.DS_Store
+
+# Logs
+*.log
+
+# Temporary files
+*.tmp
+*.swp

@@ -1,0 +1,170 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Thand Saathi - winter safety check-ins with escalation (Winter Hacks 2026)
+
+Parameters:
+  TelegramBotToken: {Type: String, NoEcho: true}
+  TelegramWebhookSecret: {Type: String, NoEcho: true, MinLength: 8}
+  TelegramBotUsername: {Type: String}
+  BedrockModelId:
+    Type: String
+    Default: ''
+    Description: Model or inference-profile ID enabled in your account. Leave empty to use template messages.
+  CheckinTimeoutSeconds: {Type: Number, Default: 900}
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Timeout: 30
+    MemorySize: 256
+    CodeUri: ../src/
+    Environment:
+      Variables:
+        PEOPLE_TABLE: !Ref PeopleTable
+        EVENTS_TABLE: !Ref EventsTable
+        CHECKINS_TABLE: !Ref CheckinsTable
+        TELEGRAM_BOT_TOKEN: !Ref TelegramBotToken
+        BEDROCK_MODEL_ID: !Ref BedrockModelId
+        CHECKIN_TIMEOUT_SECONDS: !Ref CheckinTimeoutSeconds
+
+Resources:
+  PeopleTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{AttributeName: person_id, AttributeType: S}]
+      KeySchema: [{AttributeName: person_id, KeyType: HASH}]
+
+  EventsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: person_id, AttributeType: S}
+        - {AttributeName: ts, AttributeType: N}
+      KeySchema:
+        - {AttributeName: person_id, KeyType: HASH}
+        - {AttributeName: ts, KeyType: RANGE}
+
+  CheckinsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions: [{AttributeName: checkin_id, AttributeType: S}]
+      KeySchema: [{AttributeName: checkin_id, KeyType: HASH}]
+      TimeToLiveSpecification: {AttributeName: expires, Enabled: true}
+
+  Api:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      CorsConfiguration:
+        AllowOrigins: ['*']
+        AllowMethods: [GET, POST, OPTIONS]
+        AllowHeaders: [content-type]
+
+  ApiFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: api.api.handler
+      Environment:
+        Variables:
+          STATE_MACHINE_ARN: !Ref CheckinStateMachine
+          BOT_USERNAME: !Ref TelegramBotUsername
+      Policies:
+        - DynamoDBCrudPolicy: {TableName: !Ref PeopleTable}
+        - DynamoDBCrudPolicy: {TableName: !Ref EventsTable}
+        - StepFunctionsExecutionPolicy: {StateMachineName: !GetAtt CheckinStateMachine.Name}
+      Events:
+        CreatePerson: {Type: HttpApi, Properties: {ApiId: !Ref Api, Method: POST, Path: /people}}
+        ListPeople: {Type: HttpApi, Properties: {ApiId: !Ref Api, Method: GET, Path: /people}}
+        GetPerson: {Type: HttpApi, Properties: {ApiId: !Ref Api, Method: GET, Path: '/people/{id}'}}
+        RunCheck: {Type: HttpApi, Properties: {ApiId: !Ref Api, Method: POST, Path: '/people/{id}/run'}}
+
+  IngestFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: ingestion.ingest.handler
+      Timeout: 120
+      Environment:
+        Variables:
+          STATE_MACHINE_ARN: !Ref CheckinStateMachine
+      Policies:
+        - DynamoDBCrudPolicy: {TableName: !Ref PeopleTable}
+        - DynamoDBCrudPolicy: {TableName: !Ref EventsTable}
+        - StepFunctionsExecutionPolicy: {StateMachineName: !GetAtt CheckinStateMachine.Name}
+      Events:
+        Every3Hours: {Type: Schedule, Properties: {Schedule: rate(3 hours)}}
+
+  ComposeFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: ai.compose.handler
+      Policies:
+        - Statement:
+            - {Effect: Allow, Action: ['bedrock:InvokeModel'], Resource: '*'}
+
+  SendFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: notification.send.handler
+      Policies:
+        - DynamoDBCrudPolicy: {TableName: !Ref PeopleTable}
+        - DynamoDBCrudPolicy: {TableName: !Ref EventsTable}
+        - DynamoDBCrudPolicy: {TableName: !Ref CheckinsTable}
+
+  NotifyFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: notification.notify.handler
+      Timeout: 15
+      Policies:
+        - DynamoDBCrudPolicy: {TableName: !Ref PeopleTable}
+        - DynamoDBCrudPolicy: {TableName: !Ref EventsTable}
+        - Statement:
+            - Effect: Allow
+              Action:
+                - geo-places:SearchText
+                - geo-places:SearchNearby
+                - geo-places:GetPlace
+              Resource: !Sub 'arn:${AWS::Partition}:geo-places:${AWS::Region}::provider/default'
+
+
+  WebhookFn:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: notification.webhook.handler
+      Environment:
+        Variables:
+          WEBHOOK_SECRET: !Ref TelegramWebhookSecret
+          STATE_MACHINE_ARN: !Ref CheckinStateMachine
+      Policies:
+        - DynamoDBCrudPolicy: {TableName: !Ref PeopleTable}
+        - DynamoDBCrudPolicy: {TableName: !Ref EventsTable}
+        - DynamoDBCrudPolicy: {TableName: !Ref CheckinsTable}
+        - Statement:
+            - Effect: Allow
+              Action:
+                - states:SendTaskSuccess
+                - states:StartExecution
+              Resource: !Ref CheckinStateMachine
+      Events:
+        Telegram: {Type: HttpApi, Properties: {ApiId: !Ref Api, Method: POST, Path: /telegram}}
+
+
+  CheckinStateMachine:
+    Type: AWS::Serverless::StateMachine
+    Properties:
+      DefinitionUri: ../src/workflows/statemachine.asl.json
+      DefinitionSubstitutions:
+        ComposeFnArn: !GetAtt ComposeFn.Arn
+        SendFnArn: !GetAtt SendFn.Arn
+        NotifyFnArn: !GetAtt NotifyFn.Arn
+      Policies:
+        - LambdaInvokePolicy: {FunctionName: !Ref ComposeFn}
+        - LambdaInvokePolicy: {FunctionName: !Ref SendFn}
+        - LambdaInvokePolicy: {FunctionName: !Ref NotifyFn}
+
+Outputs:
+  ApiUrl: {Value: !Sub 'https://${Api}.execute-api.${AWS::Region}.amazonaws.com'}
+  WebhookUrl: {Value: !Sub 'https://${Api}.execute-api.${AWS::Region}.amazonaws.com/telegram'}
+  StateMachineArn: {Value: !Ref CheckinStateMachine}
